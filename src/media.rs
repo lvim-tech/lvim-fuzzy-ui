@@ -53,7 +53,23 @@ pub fn kind_name(k: Kind) -> &'static str {
 /// What kind of media `path` is, by its extension (None: not media — text, an archive, a binary).
 pub fn kind_of(path: &Path) -> Option<Kind> {
     let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
+    // `.ts` is a TypeScript file far more often than an MPEG transport stream: only the stream's own packets make it a video
+    if ext == "ts" && !is_transport_stream(path) {
+        return None;
+    }
     EXTENSIONS.iter().find(|(_, exts)| exts.contains(&ext.as_str())).map(|(k, _)| *k)
+}
+
+/// An MPEG transport stream: packets of 188 bytes (192 with a time code in front), each starting with the sync byte 0x47.
+fn is_transport_stream(path: &Path) -> bool {
+    use std::io::Read;
+    let mut buf = [0u8; 576];
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let n = f.read(&mut buf).unwrap_or(0);
+    [188usize, 192].iter().any(|&size| {
+        let at = |k: usize| if size == 192 { 4 + k * size } else { k * size };
+        (0..3).all(|k| at(k) < n && buf[at(k)] == 0x47)
+    })
 }
 
 /// The preview of the media file `path` as JSON, for the preview plugin: the kind, the lines about the file
@@ -673,6 +689,18 @@ mod tests {
     fn kinds_by_extension() {
         assert_eq!(kind_of(Path::new("a/b.PNG")), Some(Kind::Image));
         assert_eq!(kind_of(Path::new("x.mkv")), Some(Kind::Video));
+        // a TypeScript file is not a video; a transport stream is
+        let d = std::env::temp_dir().join(format!("lvim-media-ts-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.ts"), "export const x = 1;\n").unwrap();
+        let mut stream = vec![0u8; 188 * 3];
+        for k in 0..3 {
+            stream[k * 188] = 0x47;
+        }
+        std::fs::write(d.join("v.ts"), stream).unwrap();
+        assert_eq!(kind_of(&d.join("a.ts")), None);
+        assert_eq!(kind_of(&d.join("v.ts")), Some(Kind::Video));
+        let _ = std::fs::remove_dir_all(&d);
         assert_eq!(kind_of(Path::new("doc.pdf")), Some(Kind::Pdf));
         assert_eq!(kind_of(Path::new("f.woff2")), Some(Kind::Font));
         assert_eq!(kind_of(Path::new("s.flac")), Some(Kind::Audio));
